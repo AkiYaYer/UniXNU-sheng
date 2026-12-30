@@ -8,6 +8,11 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: "Build host (macos-26 recommended, macos-15 fallback, Intel experimental)"
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15, macos-26-intel]
       os:
         description: "OS profile of the images"
         type: choice
@@ -57,11 +62,11 @@ permissions:
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner == 'macos-15' && 'macos-15' || inputs.macos_runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -206,6 +211,12 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-v1-${{ inputs.macos_runner }}-${{ runner.arch }}-${{ hashFiles('device/.github/workflows/package.yml') }}
+
       - name: tools
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
@@ -251,6 +262,30 @@ jobs:
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
+
+      - name: Identify NativeMetal build inputs
+        id: metal
+        if: inputs.os == 'macos'
+        run: |
+          {
+            git -C NativeMetal rev-parse HEAD
+            git -C UniXNU rev-parse HEAD
+            xcodebuild -version
+            rustc -Vv
+          } > "$RUNNER_TEMP/metal-inputs"
+          echo "digest=$(shasum -a 256 "$RUNNER_TEMP/metal-inputs" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NativeMetal Rust build and dependencies
+        if: inputs.os == 'macos'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            UniXNU/build/native-metal-v2-work/cargo-target
+            UniXNU/build/native-metal-v2-work/rust-source-stamp.json
+          key: metal-v1-${{ inputs.macos_runner }}-${{ runner.arch }}-${{ steps.refs.outputs.effective_page }}-${{ steps.metal.outputs.digest }}
 
       - name: platform seed
         id: seed-key
