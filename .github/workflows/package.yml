@@ -181,6 +181,25 @@ jobs:
           ref: ${{ steps.refs.outputs.unixnu_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Pin ArmCpu PR 19 for macOS power experiments
+        if: inputs.os == 'macos'
+        id: armcpu19
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=2194370f7eec23847ae079b209cede4ebee54a4b
+          if [[ "$(git rev-parse HEAD:drivers/ArmCpu)" != 3c8744fc103254033712706f8c45d31d4e386a72 ]]; then
+            echo "::error::Unexpected ArmCpu base. Check unixnu_ref before testing PR 19."
+            exit 1
+          fi
+          git -C drivers/ArmCpu fetch --no-tags --depth=1 https://github.com/UniXNU/ArmCpu.git "$pin"
+          git -C drivers/ArmCpu checkout --detach "$pin"
+          # Keep the runner's submodule index pinned across UniXNU feed sync.
+          git update-index --cacheinfo "160000,$pin,drivers/ArmCpu"
+          git submodule update --init --recursive -- drivers/ArmCpu
+          test "$(git -C drivers/ArmCpu rev-parse HEAD)" = "$pin"
+          echo "sha=$pin" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
@@ -414,6 +433,15 @@ jobs:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+
+      - name: Verify packaged ArmCpu checkout
+        if: inputs.os == 'macos'
+        working-directory: UniXNU
+        env:
+          EXPECTED_ARMCPU: ${{ steps.armcpu19.outputs.sha }}
+        run: |
+          test "$(git -C drivers/ArmCpu rev-parse HEAD)" = "$EXPECTED_ARMCPU"
+          git -C drivers/ArmCpu diff --exit-code HEAD -- ArmCpu.cpp ArmCpuSleep.h
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
