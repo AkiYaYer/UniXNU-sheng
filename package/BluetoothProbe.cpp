@@ -72,7 +72,7 @@ struct Bluetooth {
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
-    bool sleep_quiesced,sleep_gated_by_us;
+    bool sleep_quiesced,sleep_gated_by_us,sleep_power_saved;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -410,15 +410,19 @@ int powerOn() {
     }
     return e;
 }
-int powerOff() {
+int powerOff(bool shutdown=true) {
     if(!bt.powered)return 0;
     qbt_set_service(bt.core,false);bt.service=false;
     int e=0;
-    if(bt.geni.state!=QBT_GENI_OFF) {
-        if(bt.gated){int resumed=clockVote(nullptr,true);if(!e)e=resumed;}
-        if(bt.clocked){int shutdown=qbt_shutdown(bt.core);if(!e)e=shutdown;}
+    if(shutdown) {
+        if(bt.geni.state!=QBT_GENI_OFF) {
+            if(bt.gated){int resumed=clockVote(nullptr,true);if(!e)e=resumed;}
+            if(bt.clocked){int stopped=qbt_shutdown(bt.core);if(!e)e=stopped;}
+        }
+        if(bt.clocked && bt.geni.state!=QBT_GENI_OFF){int stopped=quiesce();if(!e)e=stopped;}
+    } else if(bt.gated && bt.geni.state!=QBT_GENI_OFF) {
+        int resumed=clockVote(nullptr,true);if(!e)e=resumed;
     }
-    if(bt.clocked && bt.geni.state!=QBT_GENI_OFF){int stopped=quiesce();if(!e)e=stopped;}
     irqMask(nullptr,true);disarmRxWake();pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(!retired)bt.gated=serialClock(false);
@@ -445,22 +449,16 @@ void powerResult(bool enabled,int error) {
 }
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
+        bt.sleep_gated_by_us = false;
+        bt.sleep_power_saved = false;
         if (bt.powered) {
-            if (!bt.gated) {
-                int ce = clockVote(nullptr, false);
-                if (ce == 0) {
-                    bt.sleep_gated_by_us = true;
-                } else {
-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
-                    if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
-                    irqMask(nullptr, true);
-                    uwr(nullptr, 0x2ac, 0x80000001u);
-                    if (bt.clocked && serialClock(false)) bt.gated = true;
-                    bt.sleep_gated_by_us = true;
-                }
-            } else {
-                bt.sleep_gated_by_us = false;
-            }
+            // Drop the WCN owner and controller supply before platform sleep;
+            // the shared rails can then be powered off by the Wi-Fi cold path
+            // (or the PMGR sleep vote) and restored by powerOn() at wake.
+            powerResult(false, 0);
+            const int e = powerOff(false);
+            if (e) printf("[bluetooth] sleep power-off error=%d\n", e);
+            bt.sleep_power_saved = true;
         }
         bt.sleep_quiesced = true;
     }
@@ -469,6 +467,14 @@ void sleepQuiesceOnWorker() {
 void sleepResumeOnWorker() {
     if (!bt.sleep_quiesced) return;
     bt.sleep_quiesced = false;
+    if (bt.sleep_power_saved) {
+        bt.sleep_power_saved = false;
+        bt.sleep_gated_by_us = false;
+        const int e = powerOn();
+        if (e) (void)powerOff(false);
+        powerResult(e == 0, e);
+        return;
+    }
     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
@@ -518,7 +524,13 @@ void worker(void *,wait_result_t) {
             // bluetoothd does not block waiting for a reply during lid-closed boot or sleep.
             uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
             if(command==1u && bt.powered) powerResult(true,0);
-            else if(command==2u) { e=powerOff(); bt.sleep_gated_by_us=false; powerResult(false,e); }
+            else if(command==2u) {
+                // Honor explicit off across resume without releasing the WCN vote twice.
+                bt.sleep_power_saved=false;
+                e=bt.powered ? powerOff() : 0;
+                bt.sleep_gated_by_us=false;
+                powerResult(false,e);
+            }
             else if(command==1u) powerResult(true,-EAGAIN);
             waitUntil(nullptr, UINT64_MAX);
             continue;
@@ -599,7 +611,7 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
     const uint32_t seq = already ? __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE)
                                  : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
     wake(nullptr);
-    for (unsigned i = 0; i < 60u; ++i) {
+    for (unsigned i = 0; i < 200u; ++i) {
         if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }

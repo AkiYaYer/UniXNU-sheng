@@ -19,10 +19,14 @@ if result.returncode != 0:
     raise SystemExit('FAIL: sheng sleep host tests')
 print(result.stdout.strip())
 sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
-if 'armcpu_sleep_psci_control(1, 0x40000004u)' not in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to core-level 0x40000004u')
-if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must not default to cluster 0x41000044u (resets to fastboot on wake)')
+if 'armcpu_sleep_psci_control(1, 0x4100c344u)' not in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to full APSS cluster 0x4100c344u')
+if 'armcpu_sleep_psci_control(1, 0x40000004u)' in sleep_src or 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must not default to old core/partial cluster states')
+for marker in ('sheng_als_sleep_quiesce(1)', 'sheng_als_sleep_quiesce(0)',
+               'sheng_orient_sleep_quiesce(1)', 'sheng_orient_sleep_quiesce(0)'):
+    if marker not in sleep_src:
+        raise SystemExit(f'FAIL: ShengSleep.cpp missing sensor sleep quiesce call {marker!r}')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce_gen('):
     raise SystemExit('FAIL: ShengSleep.cpp must call sheng_dp_sleep_quiesce() BEFORE sheng_display_standby_sleep_quiesce_gen()')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce()'):
@@ -151,6 +155,7 @@ int armcpu_sleep_register(const struct armcpu_sleep_board *) { return 0; }
 int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
 int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
+int native_ufs_ah8_control(int, int) { return 0; }
 void sheng_audio_sleep_quiesce(void) {}
 void sheng_bt_sleep_quiesce(void) {}
 void sheng_gpu_sleep_quiesce(void) {}
@@ -164,6 +169,7 @@ extern uint32_t gStrongFakeWakeGen;
 void sheng_display_standby_wake_async(void) { ++gStrongFakeWakeGen; gOrder.push_back("standby_wake"); }
 void sheng_backlight_reconcile_wake(uint32_t wake_gen) { ++gBacklightReconcileCalls; gBacklightLastGen = wake_gen; }
 void sheng_keyboard_blank_changed(void) { ++gKbReconcileCalls; }
+void sheng_keyboard_sleep_quiesce(void) {}
 void boot_reset_watchdog_ping(void) {}
 int boot_reset_watchdog_sleep_suspend(void) { return 0; }
 void boot_reset_watchdog_sleep_resume(void) {}
@@ -297,6 +303,55 @@ int main() {
     CHECK(gKbReconcileCalls == 1u);
     CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng power");
 
+    __atomic_store_n(&sheng_pm_settings_mask, SHENG_PM_SETTINGS_DEFAULT, __ATOMIC_RELEASE);
+
+    // 6. Open-lid idle sleep: another AP pin's latched TLMM raw status must not be reported as a lid wake, and prepare()
+    //    clears it so the shared TLMM summary drops.
+    resetTlmm(true);
+    *reg(62, kIntrCfg) = (3u << 5) | (3u << 2) | (1u << 1) | (1u << 4) | 1u;
+    *reg(62, kIntrStatus) = 1u;
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    prepare();
+    CHECK(*reg(62, kIntrStatus) == 0u);
+    CHECK(*reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) == 0u);
+    CHECK(gSleepLidWakeArmed == 0);
+    *reg(62, kIntrStatus) = 1u;
+    CHECK(shouldWake(SHENG_SLEEP_LID_INTID) == 0);
+    CHECK(gSource == ShengWakeNone);
+    CHECK(*reg(62, kIntrStatus) == 0u);
+    *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 1u;
+    CHECK(shouldWake(SHENG_SLEEP_LID_INTID) == 0);
+    CHECK(gSource == ShengWakeNone);
+    restore();
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+
+    // 7. Lid closed during an open-at-sleep sleep arms the later open as a wake.
+    resetTlmm(true);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    prepare();
+    setLidOpen(false);
+    *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 1u;
+    CHECK(shouldWake(SHENG_SLEEP_LID_INTID) == 0);
+    CHECK(gSource == ShengWakeNone);
+    CHECK(gSleepLidWakeArmed == 1);
+    setLidOpen(true);
+    *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 1u;
+    CHECK(shouldWake(SHENG_SLEEP_LID_INTID) == 1);
+    CHECK(gSource == ShengWakeLid);
+    restore();
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+
+    // 8. Lid closed at sleep and opened while asleep wakes as lid.
+    resetTlmm(false);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    prepare();
+    setLidOpen(true);
+    *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 1u;
+    CHECK(shouldWake(SHENG_SLEEP_LID_INTID) == 1);
+    CHECK(gSource == ShengWakeLid);
+    restore();
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+
     printf("sheng sleep integration host: %u checks PASS\n", gChecks);
     return 0;
 }
@@ -339,10 +394,11 @@ uint32_t sheng_display_standby_wake_gen(void) { return gStrongFakeWakeGen; }
                     '-fsanitize=address,undefined', '-I', str(PACKAGE),
                     str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_obj)], check=True)
     weak_syms = [
-        '_armcpu_core_midr', '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
+        '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
         '_armcpu_sleep_deep', '_armcpu_sleep_deep_gicd', '_armcpu_sleep_wake_after_control',
         '_qcom_pmgr_boot_init', '_qcom_pmgr_platform_sleep_enter', '_qcom_pmgr_platform_sleep_exit',
         '_qcom_pmgr_sleep_prepare', '_qcom_pmgr_sleep_restore',
+        '_sheng_als_sleep_quiesce', '_sheng_orient_sleep_quiesce',
     ]
     weak_flags = [f'-Wl,-U,{sym}' for sym in weak_syms]
     subprocess.run(['c++', '-std=c++17', '-DXNU_TARGET_OS_OSX=1', '-Wall', '-Wextra', '-Werror',

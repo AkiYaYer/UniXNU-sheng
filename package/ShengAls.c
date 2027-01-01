@@ -161,6 +161,21 @@ static void send_enable(void)
     native_als_stats[1] = 5;
 }
 
+/* Only the ambient light client is present in this profile (PR 377). */
+void sheng_als_sleep_quiesce(int sleeping)
+{
+    if (!gAls.mode || !gAls.svc_up) return;
+    if (sleeping) {
+        if (gAls.sensor_enabled) {
+            uint8_t pb[128];
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gAls.als_suid);
+            if (n && send_pb(pb, n) == 0) gAls.sensor_enabled = 0;
+        }
+    } else if (gAls.has_suid) {
+        send_enable();
+    }
+}
+
 /* Keep the sensor stream alive under APSS NO_WAKEUP delivery when the panel turns off so
  * ALS resumes immediately on wake without a separate ADSP-thread timer or polling loop. */
 

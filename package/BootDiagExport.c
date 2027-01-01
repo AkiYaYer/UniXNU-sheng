@@ -661,7 +661,9 @@ extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import
 extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
 extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
-extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_wow_events __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_wow_features __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_sleep_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
 extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
@@ -790,7 +792,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core, 0x41000044=partial cluster, 0x4100c344=full APSS cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -897,13 +899,45 @@ static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
   int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value < 0 || value > 2) return EINVAL;
+  if (value < 0 || value > 4) return EINVAL;
   __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
   return 0;
 }
-static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3)";
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3, 3=WoW keep association, 4=cold power off)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
+
+static int unixnu_wifi_wow_events SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_wow_events) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_wifi_wow_events, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 7) return EINVAL;
+  __atomic_store_n(&sheng_wifi_wow_events, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_wifi_wow_events[] BDE_DC = "Wi-Fi WoW wake events in mode 3 (bit0 disconnect/BSS miss, bit1 magic packet, bit2 GTK rekey failure)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_wow_events, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_wow_events, "I", d_wifi_wow_events);
+
+static int unixnu_wifi_wow_features SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_wow_features) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_wifi_wow_features, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 15) return EINVAL;
+  __atomic_store_n(&sheng_wifi_wow_features, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_wifi_wow_features[] BDE_DC = "Wi-Fi WoW mode 3 features (bit0 ARP/NS offload, bit1 GTK rekey offload, bit2 hw filter, bit3 keepalive)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_wow_features, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_wow_features, "I", d_wifi_wow_features);
 
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1760,10 +1794,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&sheng_wifi_sleep_stats && &sheng_wifi_sleep_off_enabled &&
       (sheng_wifi_sleep_off_enabled != 0u || sheng_wifi_sleep_stats[0] != 0u)) {
     static const char f_wsl[] BL_DC_STR =
-      "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u m3=%u m3_last=%d\n";
+      "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u m3=%u m3_last=%d wow=%u wow_last=%d\n";
     DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1],
            sheng_wifi_sleep_stats[2], sheng_wifi_sleep_stats[3], sheng_wifi_sleep_stats[4],
-           (int32_t)sheng_wifi_sleep_stats[5]);
+           (int32_t)sheng_wifi_sleep_stats[5], sheng_wifi_sleep_stats[6],
+           (int32_t)sheng_wifi_sleep_stats[7]);
   }
   if (&native_ufs_stats_text) {
     char urow[384];

@@ -53,10 +53,13 @@ extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((
 extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
+extern "C" void sheng_als_sleep_quiesce(int sleeping) __attribute__((weak_import));         // ShengAls.c
+extern "C" void sheng_orient_sleep_quiesce(int sleeping) __attribute__((weak_import));      // ShengOrient.c
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
 extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__((weak_import)); // AppleARMBacklight.cpp
 extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
+extern "C" void sheng_keyboard_sleep_quiesce(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
 // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
@@ -74,7 +77,6 @@ extern "C" volatile int32_t armcpu_psci[4] __attribute__((weak_import));        
 extern "C" volatile int32_t armcpu_psci_osi[3] __attribute__((weak_import));                             // ArmCpu
 extern "C" volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));                           // ArmCpu
 extern "C" volatile uint32_t armcpu_sleep_deep_gicd[2] __attribute__((weak_import));                     // ArmCpu
-extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import));                          // ArmCpu
 extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));                            // ArmCpu
 extern "C" void qcom_pmgr_boot_init(void) __attribute__((weak_import));                                 // QcomPmgr.cpp
 extern "C" void qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                   // QcomPmgr.cpp
@@ -143,6 +145,7 @@ IOMemoryMap *gTlmmMap;
 uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
+volatile int gSleepLidWakeArmed;   // lid was closed when this sleep began, or has been seen closed during it
 volatile int gSource;   // sheng_wake_source of the last wake
 const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
 
@@ -151,6 +154,12 @@ volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
 }
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 int lidClosed() {return !sheng_sleep_lid_wakes(*reg(SHENG_SLEEP_LID_GPIO, kIo));}
+
+void clearApStatuses() {
+    for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
+        if (sheng_sleep_clear_ap_status(i, gSaved[i])) *reg(i, kIntrStatus) = 0;
+    }
+}
 
 void prepare() {
     gSource = ShengWakeNone;
@@ -169,12 +178,16 @@ void prepare() {
     const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], closedAtSleep);
     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
+    gSleepLidWakeArmed = closedAtSleep ? 1 : 0;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
     // Preserve pending lid-open status when a generation-bound wake intent arrived during WillSleep;
     // otherwise clear latched edge status so only motion while asleep raises the summary.
     if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+    // Disabling a pin does not clear its raw latched status, and every AP pin shares the TLMM summary. Clear every AP pin so a
+    // stale status cannot raise SPI 208 the moment the wait starts.
+    clearApStatuses();
     barrier();
     if (qcom_pmgr_platform_sleep_enter) qcom_pmgr_platform_sleep_enter();
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -182,8 +195,28 @@ void prepare() {
 
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_LID_INTID) {
-        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
+        const uint32_t lidStatus = *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) & 1u;
+        if (!lidStatus) {
+            // The shared summary was raised by another TLMM pin; clear its latched status and keep waiting.
+            clearApStatuses();
+            barrier();
+            return 0;
+        }
+        if (!lidClosed()) {
+            if (sheng_sleep_lid_wake_allowed(sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) ? 1 : 0, 0,
+                                             gSleepLidWakeArmed ? 1 : 0)) {
+                gSource = ShengWakeLid;
+                return 1;
+            }
+            *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+            clearApStatuses();
+            barrier();
+            return 0;
+        }
+        // Closing the lid during sleep arms the later open as a wake.
+        gSleepLidWakeArmed = 1;
         *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+        clearApStatuses();
         barrier();
         sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
         return 0;
@@ -251,10 +284,13 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
         if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(1);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(1);
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        if (sheng_keyboard_sleep_quiesce) sheng_keyboard_sleep_quiesce();
         if (qcom_pmgr_sleep_prepare) qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
@@ -274,6 +310,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity.
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -300,6 +338,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity (zero logging between).
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -337,7 +377,7 @@ void sleepThread(void *, wait_result_t) {
     // Default platform-sleep PSCI deep wait to core-level 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
     uint32_t psciArg = 0;
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
-        (void)armcpu_sleep_psci_control(1, 0x40000004u);
+        (void)armcpu_sleep_psci_control(1, 0x4100c344u);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
@@ -501,11 +541,6 @@ extern "C" size_t sheng_soc_sleep_stats_format(char *out, size_t capacity) {
                (&armcpu_sleep_deep) ? armcpu_sleep_deep[6] : 0u);
     }
 
-    if (&armcpu_core_midr) {
-        socFmt(out, capacity, pos, "[midr]         c0=0x%x c1=0x%x c2=0x%x c3=0x%x c4=0x%x c5=0x%x c6=0x%x c7=0x%x\n",
-               armcpu_core_midr[0], armcpu_core_midr[1], armcpu_core_midr[2], armcpu_core_midr[3],
-               armcpu_core_midr[4], armcpu_core_midr[5], armcpu_core_midr[6], armcpu_core_midr[7]);
-    }
     if (&armcpu_gic_boot) {
         socFmt(out, capacity, pos, "[gic boot]     ig0=0x%x en0=0x%x ctlr=0x%x typer=0x%x mod0=0x%x pmr=0x%x g1=0x%x sre=0x%x\n",
                armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[3],
