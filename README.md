@@ -1,6 +1,36 @@
-# UniXNU sheng
+# UniXNU sheng (Akie Fork)
 
-[中文](README.zh-CN.md)
+[中文说明 (README.zh-CN.md)](README.zh-CN.md) · [Upstream: UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)
+
+> **Fork Overview / 本 Fork 说明**  
+> Personal fork of [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) tested on **Xiaomi Pad 6S Pro (`sheng`, CN HyperOS `OS3.0.306.0.WNXCNXM`, 12 GB / 256 GB)** running **macOS 27.3 (`26C5035r`, 16K, `NativeMetal`)**.  
+> 本仓库基于上游 `v1.1.2` 维护了稳定打包分支和电源/休眠实验分支（**Akie Power V5**），中文详细介绍请查看 [README.zh-CN.md](README.zh-CN.md)。
+
+## Fork Branches / 分支说明
+
+| Branch | Purpose | Highlights |
+| --- | --- | --- |
+| [`main`](https://github.com/AkiYaYer/UniXNU-sheng/tree/main) | **Stable baseline / 稳定基线** | Based on upstream `v1.1.2` (`d08f67e1`) with customized CI packaging workflow (Touch ID firmware extraction, runner selection, cache & retry). |
+| [`experiment/akie-power`](https://github.com/AkiYaYer/UniXNU-sheng/tree/experiment/akie-power) | **Akie Power V5 (Experimental) / 电源与休眠实验版** | Integrates upstream open PRs (`#380`, `#389`, `#406`, `#408`, `#409`) plus local fixes for Bluetooth sleep HCI timeouts and quick power-button wake. |
+
+### What's in `experiment/akie-power` (V5)
+
+- **APSS cluster deep sleep (`0x4100c344`) & `QcomPMGR`** (from upstream `#389`, `#408`): enables full APSS cluster sleep, cutting overnight standby drain from ~5–7%/hr down to ~1%/hr (observed on V4B; V5 overnight test in progress).
+- **Bluetooth & Wi-Fi sleep retention (V2 / V5)**: keeps Wi-Fi (`kern.unixnu_wifi_sleep_off=0`) and Bluetooth (`kern.unixnu_bt_sleep_mode=0`) powered across sleep by default; moves BT UART parking to the priority sleep notification and waits for `0x2042` LE extended scan disable replies to eliminate 10s HCI timeouts and `bluetoothd` restarts.
+- **Quick power-button wake (V5)**: captures a second power-button press during `WillSleep` (when the lid is open), prevents re-entering sleep, requests user activity, and arms a 1s fallback wake timer when no user timer is configured.
+- **External HDMI & display scheduling (V3 / V4B)**: merges `#380` (fixes single-plane `&BGA` stride on external DP/HDMI dock), merges `#406` (internal DPU content/cursor scheduling; pass `dpu-sched=0` to disable), and keeps the `ShengBattery` class name alongside `#409` `AppleSmartBatteryPack`/`Bank` for UniasNU temperature/GPU telemetry compatibility.
+
+### Known Limitations & Pending Verification (V5)
+
+- **Overnight validation pending**: quick wake, lid wake, and 2-minute deep sleep passed on V5; 8–12h overnight Bluetooth & battery drain validation is still pending.
+- **Touch ID after deep sleep**: `QcomPMGR` currently allows `ldob9` sleep-drop; Touch ID after a real APSS deep sleep still needs hardware verification.
+- **External HDMI smoothness**: USB-C dock HDMI outputs cleanly (e.g. 2560×1440), but window dragging and pointer movement feel lower-FPS than the 120 Hz internal panel because `ShengExternalDisplay` is currently single-layer (`MaxNumLayers=1`, no dedicated hardware cursor plane).
+- **USB-C direct DP cable**: direct C-to-DP output did not negotiate on tested hardware (suspected cable/monitor compatibility); USB-C dock HDMI works.
+- **Usage note**: Always test experimental builds via `fastboot boot` first and pick **Boot** at the boot menu. **Do not select Initialize** (and uncheck `init_data` in CI) if you want to preserve existing macOS Data.
+
+---
+
+## Upstream UniXNU sheng Documentation
 
 Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550), based on [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common).
 
