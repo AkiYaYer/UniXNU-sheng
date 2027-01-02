@@ -89,6 +89,8 @@ extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((wea
 // while asleep, [5] last registration answer, [6] will-sleep notifications, [7] has-powered-on notifications
 extern "C" {
 volatile int32_t sheng_sleep_stats[8];
+// New power presses during WillSleep, requests completed, fallback timers armed.
+volatile uint32_t sheng_quick_power_stats[3];
 // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
 volatile uint32_t sheng_system_sleeping;
 }
@@ -98,6 +100,9 @@ namespace {
 // combining active_sleep_gen (upper 32, 0 while awake) with pending_intent_gen (lower 32).
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 volatile uint32_t gSleepGenSeq;
+IOLock *gQuickLock;
+uint32_t gQuickGen;
+bool gQuickTimer;
 #endif
 volatile uint64_t gSleepGenState;
 volatile uint32_t gLidLatestClosed;
@@ -161,7 +166,32 @@ void clearApStatuses() {
     }
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The pinned ArmCpu snapshots the timer before board.prepare(). Its control
+// is an atomic load/store. Never carry our one-shot into a second platform wait.
+void clearQuickTimer() {
+    if (!gQuickTimer) return;
+    gQuickTimer = false;
+    if (armcpu_sleep_wake_after_control && armcpu_sleep_wake_after_control(0, 0) == 1)
+        (void)armcpu_sleep_wake_after_control(1, 0);
+}
+bool finishQuickPower(uint32_t active) {
+    if (!gQuickLock) return false;
+    IOLockLock(gQuickLock);
+    const bool matched = active && gQuickGen == active;
+    gQuickGen = 0;
+    clearQuickTimer();
+    IOLockUnlock(gQuickLock);
+    if (matched) __atomic_add_fetch(&sheng_quick_power_stats[1], 1u, __ATOMIC_RELAXED);
+    return matched;
+}
+#endif
+
 void prepare() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Boot core alone, interrupts masked. Never acquire the thread lock here.
+    clearQuickTimer();
+#endif
     gSource = ShengWakeNone;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) gSaved[i] = sheng_sleep_pin_usable(i) ? *reg(i, kIntrCfg) : 0;
     sheng_sleep_tlmm_keep(gSaved, gAsleep);
@@ -263,6 +293,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     switch (message) {
     case kIOMessageSystemWillSleep: {
         const uint32_t sleepGen = nextSleepGen();
+        // Close admission for an older generation before releasing its timer.
+        __atomic_store_n(&gSleepGenState, 0ull, __ATOMIC_RELEASE);
+        (void)finishQuickPower(0);
         gSource = ShengWakeNone;
         gLidClosedAtSleep = lidClosed();
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
@@ -281,7 +314,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
             }
         }
         if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
-        if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
+        // Bluetooth owns its later priority notification. Keep H4 live through application sleep preparation.
         if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
         if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(1);
@@ -301,6 +334,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillNotSleep: {
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
+        const bool quickPower = finishQuickPower(active);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
@@ -316,7 +350,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
-        if (root && sheng_sleep_should_request_user_active(ShengWakeNone, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
+        if (root && quickPower && !lidNowClosed) {
+            root->requestUserActive(root, "sheng quick power");
+        } else if (root && sheng_sleep_should_request_user_active(ShengWakeNone, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
             root->requestUserActive(root, "sheng lid");
         }
         IOLog("sheng sleep: will-not-sleep (gen=%u intent=%d lid=%s)\n",
@@ -324,11 +360,22 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     }
     case kIOMessageSystemWillPowerOn:
-        if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (root && gSource != ShengWakeNone) {
+            root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        } else if (root && gQuickLock && gTlmm && !lidClosed()) {
+            // A timer wake has no button IRQ. Attribute only a recorded press
+            // from this sleep generation, never an ordinary scheduled wake.
+            IOLockLock(gQuickLock);
+            const bool quick = gQuickGen &&
+                gQuickGen == sheng_sleep_state_active(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE));
+            IOLockUnlock(gQuickLock);
+            if (quick) root->claimSystemWakeEvent(root, kWakeEventSource, "sheng quick power");
+        }
         break;
     case kIOMessageSystemHasPoweredOn: {
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
+        const bool quickPower = finishQuickPower(active);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
@@ -344,7 +391,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
-        if (root && sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
+        if (root && quickPower && !lidNowClosed && gSource == ShengWakeNone) {
+            root->requestUserActive(root, "sheng quick power");
+        } else if (root && sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
             root->requestUserActive(root, gSource == ShengWakePower ? "sheng power" : "sheng lid");
         }
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
@@ -379,6 +428,7 @@ void sleepThread(void *, wait_result_t) {
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
         (void)armcpu_sleep_psci_control(1, 0x4100c344u);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    gQuickLock = IOLockAlloc();
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
         if (IOService::getPMRootDomain()) notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
@@ -391,6 +441,37 @@ void sleepThread(void *, wait_result_t) {
           sheng_buttons_sleep_check ? "" : ", power key check missing");
 }
 }  // namespace
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Button thread only. The original sleep press is already down or released
+// when WillSleep arrives. The ISR and platform wake path remain unchanged.
+extern "C" int sheng_sleep_quick_power(void) {
+    const uint32_t gen = sheng_sleep_state_active(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE));
+    if (!gen || !gQuickLock || !gTlmm || lidClosed()) return 0;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) return 0;
+    IOLockLock(gQuickLock);
+    if (sheng_sleep_state_active(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE)) != gen) {
+        IOLockUnlock(gQuickLock);
+        return 0;
+    }
+    const bool first = gQuickGen != gen;
+    if (first) {
+        gQuickGen = gen;
+        __atomic_add_fetch(&sheng_quick_power_stats[0], 1u, __ATOMIC_RELAXED);
+        // Software sleep can be non-cancellable. Bound the ensuing wait, but
+        // leave an existing user-configured timer untouched.
+        if (armcpu_sleep_wake_after_control && armcpu_sleep_wake_after_control(0, 0) == 0 &&
+            armcpu_sleep_wake_after_control(1, 1) == 0) {
+            gQuickTimer = true;
+            __atomic_add_fetch(&sheng_quick_power_stats[2], 1u, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(gQuickLock);
+    if (first) root->requestUserActive(root, "sheng quick power");
+    return 1;
+}
+#endif
 
 extern "C" void sheng_sleep_probe(void) {
     if (qcom_pmgr_boot_init) qcom_pmgr_boot_init();

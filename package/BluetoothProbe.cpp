@@ -24,6 +24,7 @@
 #include "WcnPower.h"
 #include "BluetoothFirmware.h"
 #include "BluetoothHciTrace.h"
+#include "BluetoothSleep.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
@@ -48,10 +49,31 @@ volatile uint32_t native_bluetooth_boot_text_length;
 volatile uint64_t native_bluetooth_ibs[8];
 /* Per HCI discovery command: sent, completed, status; then received report counts. */
 volatile uint32_t native_bluetooth_discovery[18];
+struct ShengBtSleepStats sheng_bt_sleep_stats;
 }
 namespace {
 struct bt_hci_trace *hci_trace;
 void traceHci(void *, bool tx, uint8_t type, const uint8_t *data, size_t length) {
+    // QcaBluetooth reports complete, filtered command frames and real controller events.
+    // Save opcodes only. Raw tracing still requires the diagnostic boot option.
+    auto &s = sheng_bt_sleep_stats;
+    if (tx && type == 1 && length >= 3) {
+        const uint32_t op = data[0] | (uint32_t(data[1]) << 8);
+        __atomic_store_n(&s.last_cmd, op, __ATOMIC_RELAXED);
+        if (op == 0x2042u) {
+            __atomic_add_fetch(&s.scan_sent, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.scan_pending, 1u, __ATOMIC_RELEASE);
+        }
+    } else if (!tx && type == 4 && length >= 6 && data[0] == 0x0e) {
+        const uint32_t op = data[3] | (uint32_t(data[4]) << 8);
+        __atomic_store_n(&s.last_evt, op, __ATOMIC_RELAXED);
+        if (op == 0x2042u) {
+            __atomic_store_n(&s.scan_status, uint32_t(data[5]), __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s.scan_done, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&s.scan_pending, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE)) return;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     bt_hci_record(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), ns, tx, type, data, length);
@@ -73,6 +95,7 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     bool sleep_quiesced,sleep_gated_by_us,sleep_power_saved;
+    uint32_t sleep_mode;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -364,7 +387,7 @@ int loopbackCheck() {
     e=stopEngine();if(e)return e;
     return prepareEngine();
 }
-int powerOn() {
+int bootController() {
     if(bt.powered)return 0;
     native_bluetooth_stats[14]=1;int e=resources();if(e)return e;
     native_bluetooth_stats[14]=2;
@@ -410,6 +433,12 @@ int powerOn() {
     }
     return e;
 }
+int powerOn() {
+    if(bt.powered)return 0;
+    int e=bootController();
+    __atomic_store_n(&sheng_bt_sleep_stats.boot_error,e,__ATOMIC_RELEASE);
+    return e;
+}
 int powerOff(bool shutdown=true) {
     if(!bt.powered)return 0;
     qbt_set_service(bt.core,false);bt.service=false;
@@ -426,6 +455,7 @@ int powerOff(bool shutdown=true) {
     irqMask(nullptr,true);disarmRxWake();pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(!retired)bt.gated=serialClock(false);
+    __atomic_store_n(&sheng_bt_sleep_stats.scan_pending, 0u, __ATOMIC_RELEASE);
     bt.powered=false;__atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
     int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
     return e;
@@ -433,9 +463,11 @@ int powerOff(bool shutdown=true) {
 int requestPower(void *,bool enabled) {
     uint32_t expected=0;
     if(!__atomic_compare_exchange_n(&bt.power_request,&expected,enabled?1u:2u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return EBUSY;
+    __atomic_add_fetch(&sheng_bt_sleep_stats.requests,1u,__ATOMIC_RELAXED);
     wake(nullptr);return 0;
 }
 void powerResult(bool enabled,int error) {
+    __atomic_store_n(&sheng_bt_sleep_stats.power_error,error,__ATOMIC_RELEASE);
     struct qbt_info info;qbt_get_info(bt.core,&info);
     native_bluetooth_stats[17]=info.product;native_bluetooth_stats[18]=info.soc;
     native_bluetooth_stats[19]=((uint32_t)info.rom<<16)|info.patch;
@@ -447,41 +479,106 @@ void powerResult(bool enabled,int error) {
     printf("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
 }
+void publishBtState() {
+    auto &s = sheng_bt_sleep_stats;
+    __atomic_store_n(&s.engine,(uint32_t)bt.geni.state,__ATOMIC_RELAXED);
+    __atomic_store_n(&s.owners,sheng_wcn_power_owners(),__ATOMIC_RELAXED);
+    uint32_t flags = (unsigned)bt.powered | ((unsigned)bt.gated<<1) | ((unsigned)bt.clocked<<2);
+    __atomic_store_n(&s.flags,flags,__ATOMIC_RELEASE);
+}
+// Keep controller state and the WCN vote across sleep, as in v1.1.2.
+int parkBtUart() {
+    if (bt.gated) return 0;
+    bt.sleep_gated_by_us = true;
+    if (!clockVote(nullptr,false)) return 0;
+    __atomic_add_fetch(&sheng_bt_sleep_stats.fallbacks,1u,__ATOMIC_RELAXED);
+    int e = bt.geni.state == QBT_GENI_RUN ? quiesce() : 0;
+    irqMask(nullptr,true);
+    uwr(nullptr,0x2ac,0x80000001u);
+    if (bt.clocked && serialClock(false)) bt.gated = true;
+    return e ? e : (bt.gated ? 0 : -EIO);
+}
+// Stay on the normal worker path while the last scan command is in flight.
+// No sleeps, polling or UART access from the platform's masked-interrupt hook.
+bool readyToPark(uint64_t now, uint64_t &until) {
+    if (bt.sleep_quiesced || !bt.powered) return true;
+    auto &s = sheng_bt_sleep_stats;
+    constexpr uint64_t budget = 120000000ull, minimum = 12000000ull;
+    if (!until) {
+        until = now + budget;
+        return false; // service RX and the transport at least once before deciding
+    }
+    if (!__atomic_load_n(&s.scan_pending, __ATOMIC_ACQUIRE) &&
+        !qbt_transport_tx_pending() && drained(nullptr) && now + (budget - minimum) >= until) return true;
+    if (now < until) return false;
+    __atomic_add_fetch(&s.drain_timeouts, 1u, __ATOMIC_RELAXED);
+    return true;
+}
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
+        auto &s = sheng_bt_sleep_stats;
+        bt.sleep_mode = __atomic_fetch_or(&s.policy,(uint32_t)BtBusy,__ATOMIC_ACQ_REL) & ~(uint32_t)BtBusy;
+        __atomic_store_n(&s.last_mode,bt.sleep_mode,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&s.sleeps,1u,__ATOMIC_RELAXED);
         bt.sleep_gated_by_us = false;
         bt.sleep_power_saved = false;
-        if (bt.powered) {
+        int e = 0;
+        if (bt.powered && bt.sleep_mode == BtCold) {
             // Drop the WCN owner and controller supply before platform sleep;
             // the shared rails can then be powered off by the Wi-Fi cold path
             // (or the PMGR sleep vote) and restored by powerOn() at wake.
             powerResult(false, 0);
-            const int e = powerOff(false);
+            e = powerOff(false);
             if (e) printf("[bluetooth] sleep power-off error=%d\n", e);
             bt.sleep_power_saved = true;
+        } else if (bt.powered) {
+            e = parkBtUart();
         }
+        __atomic_store_n(&s.park_ms, (uint32_t)(nowNs(nullptr)/1000000ull), __ATOMIC_RELAXED);
         bt.sleep_quiesced = true;
+        __atomic_store_n(&s.sleep_error,e,__ATOMIC_RELAXED);
+        __atomic_store_n(&s.sleep_owners,sheng_wcn_power_owners(),__ATOMIC_RELAXED);
+        publishBtState();
     }
     __atomic_store_n(&bt.sleep_acked, __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+void replyWhileParked(uint64_t &closeAt) {
+    if (bt.sleep_mode == BtCold) return;
+    uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
+    if (!command) return;
+    if (command == 2u) {
+        closeAt = 0;
+        bt.sleep_gated_by_us = false;
+        powerResult(false,powerOff(false));
+    } else {
+        powerResult(true,bt.powered ? 0 : -EAGAIN);
+    }
+    __atomic_add_fetch(&sheng_bt_sleep_stats.replies,1u,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&sheng_bt_sleep_stats.sleep_replies,1u,__ATOMIC_RELAXED);
+    publishBtState();
 }
 void sleepResumeOnWorker() {
     if (!bt.sleep_quiesced) return;
     bt.sleep_quiesced = false;
+    int e = 0;
     if (bt.sleep_power_saved) {
         bt.sleep_power_saved = false;
         bt.sleep_gated_by_us = false;
-        const int e = powerOn();
+        e = powerOn();
         if (e) (void)powerOff(false);
         powerResult(e == 0, e);
-        return;
+    } else if (bt.powered && bt.sleep_gated_by_us) {
+        if (bt.gated) e = clockVote(nullptr, true);
+        else if (bt.geni.state == QBT_GENI_STOPPED) e = qbt_geni_resume(&bt.geni);
+        if (!e) irqMask(nullptr, false);
     }
-    if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
-    if (bt.sleep_gated_by_us) {
-        bt.sleep_gated_by_us = false;
-        if (bt.gated) (void)clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
-        irqMask(nullptr, false);
-    }
+    bt.sleep_gated_by_us = false;
+    auto &s = sheng_bt_sleep_stats;
+    __atomic_add_fetch(&s.wakes,1u,__ATOMIC_RELAXED);
+    if (e) __atomic_add_fetch(&s.wake_failures,1u,__ATOMIC_RELAXED);
+    __atomic_store_n(&s.wake_error,e,__ATOMIC_RELAXED);
+    publishBtState();
+    __atomic_fetch_and(&s.policy,~(uint32_t)BtBusy,__ATOMIC_RELEASE);
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IONotifier *gBtSleepNotifier;
@@ -489,12 +586,11 @@ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_
 #endif
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"bluetooth");
-    struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
+    struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,traceHci};
     if (bt.log >= 3) {
         struct bt_hci_trace *trace = static_cast<struct bt_hci_trace *>(IOMallocZeroData(sizeof(*trace)));
         __atomic_store_n(&hci_trace, trace, __ATOMIC_RELEASE);
-        if (trace) ops.trace_hci = traceHci;
-        else printf("[bluetooth hci] allocation failed\n");
+        if (!trace) printf("[bluetooth hci] allocation failed\n");
     }
     bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
     struct qbt_transport_ops transport={nullptr,wake,requestPower};
@@ -511,21 +607,38 @@ void worker(void *,wait_result_t) {
         }
     }
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
-    uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
+    uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0,parkUntil=0;
     for(;;) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!gBtSleepNotifier && IOService::getPMRootDomain()) {
-            gBtSleepNotifier = registerSleepWakeInterest(btSleepWake, nullptr, nullptr);
+            // PM root domain sends this after application responses and LastCallBeforeSleep.
+            gBtSleepNotifier = registerPrioritySleepWakeInterest(btSleepWake, nullptr, nullptr);
+            if (gBtSleepNotifier)
+                __atomic_store_n(&sheng_bt_sleep_stats.priority, 1u, __ATOMIC_RELEASE);
+            else
+                gBtSleepNotifier = registerSleepWakeInterest(btSleepWake, nullptr, nullptr);
         }
 #endif
-        if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
+        const bool parking = __atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE) != 0;
+        if (!parking) parkUntil = 0;
+        if (parking && readyToPark(nowNs(nullptr), parkUntil)) {
+            parkUntil = 0;
             sleepQuiesceOnWorker();
+            replyWhileParked(closeAt);
             waitUntil(nullptr, UINT64_MAX);
             continue;
         }
         if (bt.sleep_quiesced) sleepResumeOnWorker();
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
+        if(command){
+            __atomic_fetch_or(&sheng_bt_sleep_stats.policy,(uint32_t)BtBusy,__ATOMIC_ACQ_REL);
+            e=command==1?powerOn():powerOff();
+            if(e && command==1)(void)powerOff();
+            powerResult(command==1,e);
+            __atomic_add_fetch(&sheng_bt_sleep_stats.replies,1u,__ATOMIC_RELAXED);
+            publishBtState();
+            __atomic_fetch_and(&sheng_bt_sleep_stats.policy,~(uint32_t)BtBusy,__ATOMIC_RELEASE);
+        }
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
@@ -543,6 +656,7 @@ void worker(void *,wait_result_t) {
         }
         uint64_t t=nowNs(nullptr);
         if(t>=health) {
+            publishBtState();
             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
@@ -570,6 +684,7 @@ void worker(void *,wait_result_t) {
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
         uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
         if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+        if (parking && deadline > t + 2000000ull) deadline = t + 2000000ull;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }
@@ -600,9 +715,10 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
                                  : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
     wake(nullptr);
     for (unsigned i = 0; i < 200u; ++i) {
-        if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
+        if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) return;
         IOSleep(5);
     }
+    __atomic_add_fetch(&sheng_bt_sleep_stats.ack_timeouts, 1u, __ATOMIC_RELAXED);
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);

@@ -24,6 +24,7 @@ extern "C" {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
+extern "C" int sheng_sleep_quick_power(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 #endif
 
@@ -224,6 +225,15 @@ void buttonsThread(void *, wait_result_t) {
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // Only a fresh down edge can reverse WillSleep. Consume its release too,
+        // so loginwindow cannot convert the wake request into another sleep.
+        if (!swallow && physicalPowerPressed && sheng_sleep_quick_power && sheng_sleep_quick_power()) {
+            __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+            swallow = 1;
+            mask &= ~kReportPower;
+            powerHoldUntil = 0;
+            lockScreenPowerSleep = false;
+        }
         if (!swallow) {
             if (physicalPowerPressed) {
                 const bool panelOff = &native_legacy_panel_off &&

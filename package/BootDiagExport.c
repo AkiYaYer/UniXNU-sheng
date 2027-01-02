@@ -891,6 +891,59 @@ static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
 
+#include "BluetoothSleep.h"
+extern struct ShengBtSleepStats sheng_bt_sleep_stats __attribute__((weak_import));
+static int unixnu_bt_sleep_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_bt_sleep_stats) return ENOTSUP;
+  uint32_t *policy = &sheng_bt_sleep_stats.policy;
+  uint32_t old = __atomic_load_n(policy, __ATOMIC_ACQUIRE);
+  int value = (int)(old & ~(uint32_t)BtBusy);
+  if (req->newptr) {
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+  }
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < BtKeep || value > BtCold) return EINVAL;
+  if ((old & BtBusy) || (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)))
+    return EBUSY;
+  return __atomic_compare_exchange_n(policy, &old, (uint32_t)value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : EBUSY;
+}
+static const char d_bt_sleep[] BDE_DC = "Bluetooth sleep (0=retain and reply, 1=retain and reply (alias), 2=cold power off)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_sleep_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_sleep_mode, "I", d_bt_sleep);
+
+static int unixnu_bt_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_bt_sleep_stats) return ENOTSUP;
+  char text[768];
+  static const char fmt[] BDE_DC =
+      "mode=%u busy=%u last_mode=%u sleeps=%u wakes=%u requests=%u replies=%u sleep_replies=%u "
+      "powered=%u gated=%u clocked=%u geni=%u owners=0x%x sleep_owners=0x%x fallbacks=%u "
+      "sleep_error=%d wake_error=%d wake_failures=%u power_error=%d boot_error=%d "
+      "priority=%u park_ms=%u drain_timeouts=%u ack_timeouts=%u cmd=0x%x complete=0x%x "
+      "scan_sent=%u scan_done=%u scan_pending=%u scan_status=%u\n";
+#define BT_READ(field) __atomic_load_n(&sheng_bt_sleep_stats.field, __ATOMIC_ACQUIRE)
+  const uint32_t policy = BT_READ(policy), flags = BT_READ(flags);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  const int n = snprintf(text, sizeof text, fmt, policy & ~(uint32_t)BtBusy, (policy & BtBusy) ? 1u : 0u,
+      BT_READ(last_mode), BT_READ(sleeps), BT_READ(wakes), BT_READ(requests), BT_READ(replies), BT_READ(sleep_replies),
+      flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u, BT_READ(engine), BT_READ(owners), BT_READ(sleep_owners),
+      BT_READ(fallbacks), BT_READ(sleep_error), BT_READ(wake_error), BT_READ(wake_failures), BT_READ(power_error), BT_READ(boot_error),
+      BT_READ(priority), BT_READ(park_ms), BT_READ(drain_timeouts), BT_READ(ack_timeouts),
+      BT_READ(last_cmd), BT_READ(last_evt), BT_READ(scan_sent), BT_READ(scan_done),
+      BT_READ(scan_pending), BT_READ(scan_status));
+#pragma clang diagnostic pop
+#undef BT_READ
+  if (n <= 0 || (size_t)n >= sizeof text) return ENOTSUP;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_bt_diag[] BDE_DC = "Bluetooth sleep worker state, requests and errors";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_diag, "A", d_bt_diag);
+
 static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
@@ -1069,6 +1122,7 @@ static int unixnu_sleep_wake_after SYSCTL_HANDLER_ARGS {
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
   if (value < 0 || value > 3600) return EINVAL;
+  if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
   return armcpu_sleep_wake_after_control(1, (uint32_t)value) == 0 ? 0 : EINVAL;
 }
 static const char d_sleep_wake_after[] BDE_DC = "Platform sleep timer wake deadline in seconds (0=disabled, 1..3600)";
@@ -1494,6 +1548,7 @@ extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
+extern volatile uint32_t sheng_quick_power_stats[3] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
@@ -1743,10 +1798,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   }
   if (&sheng_sleep_stats) {
     static const char f_slp[] BL_DC_STR =
-      "[sleep] stage=%d sleeps=%d lid=%d pwr=%d will=%d woke=%d btn_stage=%d btn_irqs=%d btn_rpts=%d\n";
+      "[sleep] stage=%d sleeps=%d lid=%d pwr=%d will=%d woke=%d btn_stage=%d btn_irqs=%d btn_rpts=%d quick=%u matched=%u timer=%u\n";
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
-           sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+           sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0,
+           sheng_quick_power_stats ? sheng_quick_power_stats[0] : 0u,
+           sheng_quick_power_stats ? sheng_quick_power_stats[1] : 0u,
+           sheng_quick_power_stats ? sheng_quick_power_stats[2] : 0u);
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
     static const char f_sdp[] BL_DC_STR =
@@ -1844,6 +1902,110 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
 static const char d_disp_diag[] BDE_DC = "Live GopFramebuffer and Adreno740 telemetry snapshot";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_disp_diag, "A",
             d_disp_diag);
+// The storage build generates zero-returning defaults from the matching BootLog.c
+// declarations. An available provider may legitimately have zero events.
+extern unsigned sheng_swap_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_dpu_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_swap_sched_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_dpu_owner_rejects_v1(uint64_t *) __attribute__((weak_import));
+extern unsigned sheng_swap_class_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+
+enum {
+  TimingFront = 37,
+  TimingDpu = 43,
+  TimingSchedRaw = 20,
+  TimingSched = 21,
+  TimingClass = 16,
+  TimingBuckets = 9,
+  TimingCapacity = 5120
+};
+
+// Scalar counters precede histograms. Each histogram has disjoint buckets ending
+// at 100, 250, 500, 1000, 2000, 4000, 8000, 16000 us inclusive, then overflow.
+// Concurrent readers have private buffers. Writers may advance between counters.
+static int timing_row(char *text, size_t cap, size_t *used, const char *tag, const char *names,
+                      const uint64_t *values, unsigned count, unsigned histograms, unsigned available) {
+  size_t pos = *used;
+  const unsigned scalars = count - histograms * TimingBuckets;
+  int n = snprintf(text + pos, cap - pos, "[%s] v=1 available=%u", tag, available);
+  if (n < 0 || (size_t)n >= cap - pos) return EOVERFLOW;
+  pos += (size_t)n;
+  if (available) {
+    for (unsigned i = 0; i < count;) {
+      const unsigned width = i < scalars ? 1 : TimingBuckets;
+      const size_t length = strlen(names);
+      if (!length || length + 2 >= cap - pos) return EOVERFLOW;
+      text[pos++] = ' ';
+      memcpy(text + pos, names, length);
+      pos += length;
+      names += length + 1;
+      for (unsigned j = 0; j < width; ++j) {
+        n = snprintf(text + pos, cap - pos, "%c%llu", j ? '/' : '=', (unsigned long long)values[i++]);
+        if (n < 0 || (size_t)n >= cap - pos) return EOVERFLOW;
+        pos += (size_t)n;
+      }
+    }
+    if (*names) return EINVAL;
+  }
+  if (cap - pos < 2) return EOVERFLOW;
+  text[pos++] = '\n';
+  text[pos] = 0;
+  *used = pos;
+  return 0;
+}
+
+static int timing_report(char *text, size_t cap, size_t *used) {
+  static const char front[] BDE_DC =
+      "waits\0head_change\0cursor_preempt\0other_preempt\0disappeared\0abandoned\0abandoned_us\0rewait\0before_wait\0"
+      "adjacent\0budget_expired\0combined\0deferred\0desktop_ok\0cursor_ok\0other_ok\0desktop_fail\0cursor_fail\0other_fail\0"
+      "desktop_validate_submit_us\0desktop_submit_latch_us\0desktop_validate_latch_us\0"
+      "cursor_validate_submit_us\0cursor_submit_latch_us\0cursor_validate_latch_us\0"
+      "other_validate_submit_us\0other_submit_latch_us\0other_validate_latch_us\0cursor_hist\0";
+  static const char dpu[] BDE_DC =
+      "attempts\0flip\0cursor\0combined\0video\0full\0fallback\0reject_flush\0reject_dma45\0reject_stopped\0reject_mmio\0"
+      "reject_plan\0reject_other\0lock_wait_us\0lock_hold_us\0full_us\0lock_wait_hist\0lock_hold_hist\0full_hist\0";
+  static const char sched[] BDE_DC =
+      "desktop_promoted\0cursor_yielded\0fence_protected\0fence_budget_expired\0"
+      "cursor_captured\0cursor_superseded\0cursor_drained\0drain_throttled\0"
+      "owner_reject\0blank_reject\0plan_capacity_degraded\0reentry_deferred\0"
+      "ubwc_desktop_promoted\0eligible_wait_us\0eligible_wait_n\0"
+      "blocked_by_latch_us\0blocked_by_cursor_us\0max_queue_depth\0"
+      "drain_pin_deferred\0barrier_breaks\0dpu_owner_rejects\0";
+  static const char swap_class[] BDE_DC =
+      "content\0bg_same\0bg_change\0off_noop\0off_real\0timed\0bypass\0bypass_max_us\0"
+      "rej_order\0rej_blank\0rej_future\0rej_other\0rej_hide\0fold_miss_image\0fold_miss_fence\0fold_miss_order\0";
+  uint64_t values[TimingDpu];
+  _Static_assert(TimingDpu >= TimingFront && TimingDpu >= TimingSched && TimingDpu >= TimingClass,
+                 "timing snapshot capacity");
+  *used = 0;
+  unsigned ready = sheng_swap_snapshot_v1 && sheng_swap_snapshot_v1(values, TimingFront) == 1;
+  int error = timing_row(text, cap, used, "swap front", front, values, TimingFront, 1, ready);
+  if (error) return error;
+  ready = sheng_dpu_snapshot_v1 && sheng_dpu_snapshot_v1(values, TimingDpu) == 1;
+  error = timing_row(text, cap, used, "swap dpu", dpu, values, TimingDpu, 3, ready);
+  if (error) return error;
+  ready = sheng_swap_sched_snapshot_v1 && sheng_swap_sched_snapshot_v1(values, TimingSchedRaw) == 1 &&
+          sheng_dpu_owner_rejects_v1 && sheng_dpu_owner_rejects_v1(&values[TimingSchedRaw]) == 1;
+  error = timing_row(text, cap, used, "swap sched", sched, values, TimingSched, 0, ready);
+  if (error) return error;
+  ready = sheng_swap_class_snapshot_v1 && sheng_swap_class_snapshot_v1(values, TimingClass) == 1;
+  return timing_row(text, cap, used, "swap class", swap_class, values, TimingClass, 0, ready);
+}
+
+static int unixnu_swap_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char *text = IOMallocData(TimingCapacity);
+  if (!text) return ENOMEM;
+  size_t used;
+  int error = timing_report(text, TimingCapacity, &used);
+  if (!error) error = SYSCTL_OUT(req, text, used);
+  IOFreeData(text, TimingCapacity);
+  return error;
+}
+static const char d_swap_diag[] BDE_DC = "Display queue and DPU submission counters, cumulative microseconds";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_swap_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_swap_diag, "A",
+            d_swap_diag);
+
 static uint8_t *shot_data[DiagShots];
 static uint32_t shot_time[DiagShots], shot_index[DiagShots], shot_w, shot_h, shot_taken, shot_first, shot_first_read, shots_kept;
 static void shot_tick(unsigned now) {

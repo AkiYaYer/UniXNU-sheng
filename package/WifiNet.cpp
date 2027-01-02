@@ -1079,7 +1079,8 @@ extern "C" int sheng_wifi_cold_suspend(void) __attribute__((weak_import));
 extern "C" int sheng_wifi_cold_resume(void) __attribute__((weak_import));
 extern "C" void sheng_wifi_stack_ready(void);
 
-// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 4):
+// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 0):
+//   0: keep the Wi-Fi stack running.
 //   1: turn radio off on will-sleep (nw_wifi_power(0)) and back on at wake; Apple80211
 //      keeps the last station snapshot during sleep so CoreWiFi does not see a
 //      WiFi-off transition, and a delayed wake link-down lets the daemon join the
@@ -1092,7 +1093,7 @@ extern "C" void sheng_wifi_stack_ready(void);
 // sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state,
 //                         [6] wow_suspended, [7] last_wow_state.
 extern "C" {
-volatile uint32_t sheng_wifi_sleep_off_enabled = 4;
+volatile uint32_t sheng_wifi_sleep_off_enabled = 0;
 volatile uint32_t sheng_wifi_wow_events = 0;
 volatile uint32_t sheng_wifi_wow_features = NW_WIFI_WOW_FEATURES_DEFAULT;
 volatile uint32_t sheng_wifi_sleep_stats[8];

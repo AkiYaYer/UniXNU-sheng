@@ -154,6 +154,12 @@ volatile int32_t native_keyboard_stats[17] = {7};
 int armcpu_sleep_register(const struct armcpu_sleep_board *) { return 0; }
 int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
 int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
+static uint32_t timerSeconds;
+int armcpu_sleep_wake_after_control(int set, uint32_t seconds) {
+    if (!set) return (int)timerSeconds;
+    timerSeconds = seconds;
+    return 0;
+}
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
 int native_ufs_ah8_control(int, int) { return 0; }
 void sheng_audio_sleep_quiesce(void) {}
@@ -352,6 +358,53 @@ int main() {
     restore();
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
 
+    // A new edge during WillSleep requests activity once and consumes its release.
+    IOLock quickLock{};
+    gQuickLock = &quickLock;
+    resetTlmm(true);
+    root.userActiveReasons.clear();
+    CHECK(!sheng_sleep_quick_power());
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(sheng_sleep_quick_power() && sheng_sleep_quick_power());
+    CHECK(timerSeconds == 1 && root.userActiveReasons.size() == 1);
+    CHECK(sheng_quick_power_stats[0] == 1 && sheng_quick_power_stats[2] == 1);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+    CHECK(timerSeconds == 0 && sheng_quick_power_stats[1] == 1 && !sheng_sleep_quick_power());
+    CHECK(root.userActiveReasons.back() == "sheng quick power");
+
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(sheng_sleep_quick_power() && timerSeconds == 1);
+    prepare(); // ArmCpu already captured its deadline
+    CHECK(timerSeconds == 0);
+    restore();
+    root.wakeEventReasons.clear();
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillPowerOn, nullptr, nullptr, 0);
+    CHECK(root.wakeEventReasons.size() == 1 && root.wakeEventReasons[0] == "sheng quick power");
+    root.userActiveReasons.clear();
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng quick power");
+    CHECK(sheng_quick_power_stats[1] == 2 && !gQuickGen);
+
+    // A new sleep supersedes a previous press without arming another wake.
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(sheng_sleep_quick_power() && timerSeconds == 1);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(!gQuickGen && timerSeconds == 0);
+    root.wakeEventReasons.clear();
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillPowerOn, nullptr, nullptr, 0);
+    CHECK(root.wakeEventReasons.empty());
+    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    timerSeconds = 22;
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(sheng_sleep_quick_power() && timerSeconds == 22);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+    CHECK(timerSeconds == 22);
+    timerSeconds = 0;
+    setLidOpen(false);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+    CHECK(!sheng_sleep_quick_power() && timerSeconds == 0);
+    sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+
     printf("sheng sleep integration host: %u checks PASS\n", gChecks);
     return 0;
 }
@@ -395,12 +448,12 @@ uint32_t sheng_display_standby_wake_gen(void) { return gStrongFakeWakeGen; }
                     str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_obj)], check=True)
     weak_syms = [
         '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
-        '_armcpu_sleep_deep', '_armcpu_sleep_deep_gicd', '_armcpu_sleep_wake_after_control',
+        '_armcpu_sleep_deep', '_armcpu_sleep_deep_gicd',
         '_qcom_pmgr_boot_init', '_qcom_pmgr_platform_sleep_enter', '_qcom_pmgr_platform_sleep_exit',
         '_qcom_pmgr_sleep_prepare', '_qcom_pmgr_sleep_restore',
         '_sheng_als_sleep_quiesce', '_sheng_orient_sleep_quiesce',
     ]
-    weak_flags = [f'-Wl,-U,{sym}' for sym in weak_syms]
+    weak_flags = [f'-Wl,-U,{sym}' for sym in weak_syms] if sys.platform == 'darwin' else []
     subprocess.run(['c++', '-std=c++17', '-DXNU_TARGET_OS_OSX=1', '-Wall', '-Wextra', '-Werror',
                     '-Wno-unused-function', '-Wno-unused-variable', '-O1', '-g',
                     '-fsanitize=address,undefined', '-I', str(tmp_path), '-I', str(mock_inc),
