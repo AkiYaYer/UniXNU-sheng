@@ -1,6 +1,42 @@
-# UniXNU sheng
+# UniXNU sheng（Akie 定制与实验 Fork）
 
-[English](README.md)
+[English](README.md) · [上游原仓库：UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)
+
+> **本 Fork 说明**  
+> 本仓库是 [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) 的个人定制与电源/休眠实验分支，实机验证环境为 **小米平板 6S Pro（`sheng`，国行 HyperOS `OS3.0.306.0.WNXCNXM`，12 GB / 256 GB）**，目标系统 **macOS 27.3（`26C5035r`，16K，NativeMetal）**。
+
+## 分支说明（不知道看哪个分支先看这里）
+
+| 分支 | 定位 | 说明 |
+| --- | --- | --- |
+| [`main`](https://github.com/AkiYaYer/UniXNU-sheng/tree/main) | **稳定版基线** | 基于上游 `v1.1.2`（`d08f67e1`），主要定制了 CI 打包工作流（补齐 Touch ID 双指纹固件提取、构建机选择、缓存与失败重试）。适合日常稳定使用。 |
+| [`experiment/akie-power`](https://github.com/AkiYaYer/UniXNU-sheng/tree/experiment/akie-power) | **Akie Power V5（实验版）** | 整合了上游尚未合并的电源、休眠与显示相关开放 PR（`#380`、`#389`、`#406`、`#408`、`#409`），并加入了蓝牙休眠与快速按电源键唤醒的本地修复。 |
+
+## `experiment/akie-power`（V5）的主要改动
+
+1. **深度休眠与待机功耗优化（整合 `#389`、`#408`）**
+   - 引入 `QcomPMGR` 并默认开启全 APSS 集群深睡（`0x4100c344`），将整晚待机掉电从原版约 5–7%/小时 降至约 **1%/小时**（V4B 12 小时实测约 12%，V5 隔夜待验收）。
+2. **蓝牙与 Wi-Fi 休眠稳定性修复（V2 / V5）**
+   - 默认保持 Wi-Fi（`kern.unixnu_wifi_sleep_off=0`）与蓝牙（`kern.unixnu_bt_sleep_mode=0`）供电不冷断电，避免唤醒后掉网或蓝牙无法扫描；
+   - V5 将蓝牙 UART 挂起推迟到优先级休眠通知（`registerPrioritySleepWakeInterest`），并等待 `0x2042` 扫描停止指令应答完成后再挂起，修复此前 10 秒 HCI 超时导致 `bluetoothd` 反复重启的问题，补充 `kern.unixnu_bt_diag` 诊断计数。
+3. **息屏/休眠过渡期快速按电源键唤醒（V5）**
+   - 修复锁屏后数秒内再次按电源键无法立即亮屏的问题：在 `WillSleep` 阶段识别开盖状态下的第二次电源键按下，吞掉释放沿防止二次休眠，并在未设置用户定时器时配置 1 秒备用唤醒。
+4. **外接显示、鼠标流畅度与电池遥测（V3 / V4B）**
+   - 合入 `#380` 修复扩展坞 HDMI 外接显示的单平面 `&BGA` 步幅问题（实测 2560×1440 可正常输出）；
+   - 合入 `#406` 内屏 DPU 内容/光标调度器改善移动鼠标时的窗口跟手性（可用 boot-arg `dpu-sched=0` 关闭对照）；
+   - 合入 `#409` 的 `AppleSmartBatteryPack` / `AppleSmartBatteryBank` 节点，同时保留 `ShengBattery` 主类名以兼容 UniasNU 的 CPU/GPU 温度监控。
+
+## 当前已知限制与待实测项（V5）
+
+- **隔夜待机待验收**：V5 已通过快速按键唤醒、合盖唤醒和 2 分钟深度休眠实测（`bluetoothd` PID 不变、无 `0x2042` 超时），8–12 小时整晚待机与蓝牙稳定性仍在验证中。
+- **深睡后 Touch ID 待验证**：`QcomPMGR` 中指纹供电 `ldob9` 允许深睡断电，经历真实 APSS 深睡后指纹是否需要复位仍有待实机确认。
+- **扩展坞 HDMI 外接屏帧率偏低**：扩展坞 HDMI 可正常出图，但拖动窗口/滑动鼠标体感不如 120 Hz 平板内屏流畅（当前外接显示驱动 `ShengExternalDisplay` 为单层输出、无独立硬件光标层，移动鼠标需 GPU 重绘整屏，属于架构限制而非 V5 新回归）。
+- **USB-C 直连 DP**：实测直连线未协商成功（扩展坞 HDMI 正常），疑似线材或显示器兼容问题。
+- **使用提醒**：试用实验镜像时请先用 `fastboot boot` 临时启动，并在引导菜单选择 **Boot**；保留现有 macOS 数据升级时**切勿选择 Initialize**，运行 CI 时取消勾选 `init_data`。
+
+---
+
+## 上游 UniXNU sheng 原版说明
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
